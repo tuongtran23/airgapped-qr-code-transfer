@@ -13,11 +13,16 @@
         class="flex flex-col items-start w-full items-center justify-center align-middle"
       >
         <div class="text-xl my-4">Data Receiver Mode</div>
-        <div class="text-sm mb-4">{{user_message}}</div>
+
+        <div class="text-sm mb-4">
+          {{user_message}}
+        </div>
+
         <div class="text-sm mb-4">
           Progress: {{Object.keys(decoded_chunks).length}} /
           {{file_metadata.chunks || 0}}
         </div>
+
         <button
           v-if="!is_receiving"
           v-on:click="start_receiver"
@@ -25,6 +30,7 @@
         >
           Start Receiver
         </button>
+
         <button
           v-else
           v-on:click="stop_receiver"
@@ -32,36 +38,59 @@
         >
           Stop Receiver
         </button>
-        <video id="videoElement" muted autoplay playsinline></video>
+
+        <video
+          id="videoElement"
+          muted
+          autoplay
+          playsinline
+          class="max-w-full"
+        ></video>
       </div>
     </div>
+
     <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@undecaf/zbar-wasm@latest/dist/index.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.0.3/pako.min.js"></script>
+
     <script>
-      const { createApp, ref, reactive, onMounted, computed } = Vue;
+      const { createApp, ref, reactive, onMounted } = Vue;
 
       createApp({
         setup() {
-          const user_message = ref("Click receive button to start receiving");
+          const user_message = ref(
+            "Click receive button to start receiving"
+          );
+
           const decoded_chunks = ref({});
           const total_chunks = ref(-1);
           const file_metadata = reactive({});
           const is_receiving = ref(false);
-          let canvas, context, videoElement;
+
+          let canvas = null;
+          let context = null;
+          let videoElement = null;
+          let cameraStream = null;
 
           const decode_data = (input_string) => {
             const encoded_data = atob(input_string.split(",")[1]);
-            const encoded_array = Array.from(encoded_data, (char) =>
-              char.charCodeAt(0)
+
+            const encoded_array = Array.from(
+              encoded_data,
+              (char) => char.charCodeAt(0)
             );
+
             const utf8Decoder = new TextDecoder();
+
             const output_string = utf8Decoder.decode(
               new Uint8Array(encoded_array)
             );
-            const data_array = Array.from(output_string, (char) =>
-              char.charCodeAt(0)
+
+            const data_array = Array.from(
+              output_string,
+              (char) => char.charCodeAt(0)
             );
+
             return {
               index: parseInt(input_string.split(",")[0]),
               data: data_array,
@@ -72,82 +101,283 @@
             const blob = new Blob([data]);
             const dummy_element = document.createElement("a");
             const url = URL.createObjectURL(blob);
+
             dummy_element.href = url;
             dummy_element.download = fileName;
+
             dummy_element.click();
+
             URL.revokeObjectURL(url);
+          };
+
+          const stop_camera = () => {
+            if (cameraStream) {
+              cameraStream.getTracks().forEach((track) => {
+                track.stop();
+              });
+
+              cameraStream = null;
+            }
+
+            if (videoElement) {
+              videoElement.srcObject = null;
+            }
           };
 
           const stop_receiver = () => {
             is_receiving.value = false;
+
             decoded_chunks.value = {};
             Object.assign(file_metadata, {});
-            user_message.value = "Click receive button to start receiving";
+
+            user_message.value =
+              "Click receive button to start receiving";
+
+            stop_camera();
+          };
+
+          const start_camera = async () => {
+            if (!navigator.mediaDevices) {
+              throw new Error(
+                "Camera API is not available. Make sure you are using HTTPS."
+              );
+            }
+
+            console.log("Requesting camera permission...");
+
+            cameraStream =
+              await navigator.mediaDevices.getUserMedia({
+                video: {
+                  facingMode: {
+                    ideal: "environment",
+                  },
+                },
+                audio: false,
+              });
+
+            console.log("Camera permission granted.");
+
+            videoElement.srcObject = cameraStream;
+
+            await videoElement.play();
+
+            console.log(
+              "Video dimensions:",
+              videoElement.videoWidth,
+              "x",
+              videoElement.videoHeight
+            );
+
+            // Wait until the camera actually provides dimensions.
+            let attempts = 0;
+
+            while (
+              (videoElement.videoWidth === 0 ||
+                videoElement.videoHeight === 0) &&
+              attempts < 50
+            ) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, 100)
+              );
+
+              attempts++;
+            }
+
+            if (
+              videoElement.videoWidth === 0 ||
+              videoElement.videoHeight === 0
+            ) {
+              throw new Error(
+                "Camera started but no video frames were received."
+              );
+            }
+
+            canvas.width = videoElement.videoWidth;
+            canvas.height = videoElement.videoHeight;
+
+            console.log(
+              "Canvas dimensions:",
+              canvas.width,
+              "x",
+              canvas.height
+            );
           };
 
           const start_receiver = async () => {
             decoded_chunks.value = {};
-            is_receiving.value = true;
-            while (
-              file_metadata.chunks != Object.keys(decoded_chunks.value).length
-            ) {
-              try {
-                await new Promise((r) => setTimeout(r, 10));
-                context.drawImage(videoElement, 0, 0);
-                image_data = context.getImageData(
-                  0,
-                  0,
-                  canvas.width,
-                  canvas.height
-                );
-                let symbols = await zbarWasm.scanImageData(image_data);
-                if (!symbols || !symbols.length) {
-                  continue;
+            is_receiving.value = false;
+
+            try {
+              // IMPORTANT:
+              // Camera permission is requested directly as a result
+              // of the user's button click.
+              await start_camera();
+
+              is_receiving.value = true;
+              user_message.value = "Camera started. Scanning...";
+
+              while (
+                file_metadata.chunks !=
+                Object.keys(decoded_chunks.value).length
+              ) {
+                try {
+                  await new Promise((r) => setTimeout(r, 10));
+
+                  context.drawImage(
+                    videoElement,
+                    0,
+                    0,
+                    canvas.width,
+                    canvas.height
+                  );
+
+                  const image_data = context.getImageData(
+                    0,
+                    0,
+                    canvas.width,
+                    canvas.height
+                  );
+
+                  let symbols =
+                    await zbarWasm.scanImageData(image_data);
+
+                  if (!symbols || !symbols.length) {
+                    continue;
+                  }
+
+                  let decoded_data = symbols[0].decode();
+
+                  console.log("QR data detected:", decoded_data);
+
+                  if (decoded_data.includes("chunks")) {
+                    Object.assign(
+                      file_metadata,
+                      JSON.parse(decoded_data)
+                    );
+
+                    decoded_chunks.value = {};
+
+                    user_message.value =
+                      `Transferring file: ${file_metadata.name}`;
+
+                  } else if (
+                    decoded_data.split(",").length == 2
+                  ) {
+                    let raw_data = decode_data(decoded_data);
+
+                    decoded_chunks.value[raw_data["index"]] =
+                      raw_data["data"];
+                  }
+
+                  window.decoded_chunks =
+                    decoded_chunks.value;
+
+                } catch (error) {
+                  console.error("Error in scan loop:", error);
                 }
-                let decoded_data = symbols[0].decode();
-                if (decoded_data.includes("chunks")) {
-                  Object.assign(file_metadata, JSON.parse(decoded_data));
+
+                if (!is_receiving.value) {
+                  Object.assign(file_metadata, {});
                   decoded_chunks.value = {};
-                  user_message.value = `Transferring file: ${file_metadata.name}`;
-                } else if (decoded_data.split(",").length == 2) {
-                  let raw_data = decode_data(decoded_data);
-                  decoded_chunks.value[raw_data["index"]] = raw_data["data"];
+
+                  user_message.value =
+                    "Click receive button to start receiving";
+
+                  return;
                 }
-                window.decoded_chunks = decoded_chunks.value;
-              } catch (error) {
-                console.error("Error in Loop: ", error);
               }
-              if (!is_receiving.value) {
-                Object.assign(file_metadata, {});
-                decoded_chunks.value = {};
-                user_message.value = "Click receive button to start receiving";
-                return true;
+
+              user_message.value = "Data Transfer Complete";
+
+              let output_array = [];
+
+              for (
+                let i = 0;
+                i < file_metadata.chunks;
+                i++
+              ) {
+                output_array = output_array.concat(
+                  decoded_chunks.value[i]
+                );
               }
+
+              let output_unit8array =
+                Uint8Array.from(output_array);
+
+              window.output_unit8array =
+                output_unit8array;
+
+              let infalted_array =
+                pako.inflate(
+                  window.output_unit8array
+                );
+
+              download_file(
+                infalted_array,
+                file_metadata.name
+              );
+
+              stop_receiver();
+
+            } catch (error) {
+              console.error("Camera/Receiver error:", error);
+
+              is_receiving.value = false;
+
+              if (error.name === "NotAllowedError") {
+                user_message.value =
+                  "Camera permission was denied. Please allow camera access in Chrome settings.";
+
+              } else if (error.name === "NotFoundError") {
+                user_message.value =
+                  "No camera was found on this device.";
+
+              } else if (error.name === "NotReadableError") {
+                user_message.value =
+                  "The camera is already being used by another application.";
+
+              } else if (error.name === "SecurityError") {
+                user_message.value =
+                  "Camera access is blocked because this page is not running in a secure context (HTTPS).";
+
+              } else {
+                user_message.value =
+                  `Camera error: ${error.name || "Unknown"} - ${
+                    error.message || error
+                  }`;
+              }
+
+              stop_camera();
             }
-            user_message.value = "Data Transfer Complete";
-            output_array = [];
-            for (let i = 0; i < file_metadata.chunks; i++) {
-              output_array = output_array.concat(decoded_chunks.value[i]);
-            }
-            let output_unit8array = Uint8Array.from(output_array);
-            window.output_unit8array = output_unit8array;
-            let infalted_array = pako.inflate(window.output_unit8array);
-            download_file(infalted_array, file_metadata.name);
-            stop_receiver();
           };
 
-          onMounted(async () => {
-            console.log("Application Initialized ...");
-            videoElement = document.getElementById("videoElement");
-            videoElement.srcObject = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: "environment" },
-            });
-            canvas = document.createElement("canvas");
+          onMounted(() => {
+            console.log("Application Initialized...");
+
+            videoElement =
+              document.getElementById("videoElement");
+
+            canvas =
+              document.createElement("canvas");
+
             context = canvas.getContext("2d");
-            await new Promise((r) => setTimeout(r, 2000));
-            canvas.height = videoElement.videoHeight;
-            canvas.width = videoElement.videoWidth;
-            context.drawImage(videoElement, 0, 0);
+
+            console.log(
+              "Secure context:",
+              window.isSecureContext
+            );
+
+            console.log(
+              "MediaDevices:",
+              navigator.mediaDevices
+            );
+
+            // IMPORTANT:
+            // Do NOT call getUserMedia() here.
+            //
+            // Camera access is requested only from
+            // start_receiver(), which is triggered by
+            // the user's "Start Receiver" button.
           });
 
           return {
